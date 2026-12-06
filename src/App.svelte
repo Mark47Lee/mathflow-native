@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import MathEditor from './lib/MathEditor.svelte';
+  import { mathMLDocument, acceptsLatex } from './lib/math-editor.js';
   import { invoke, isTauri } from '@tauri-apps/api/core';
   import { pathFor, eraseAt, bounded } from './lib/ink.js';
   import { viewport, zoomAt, dockAt, inkBounds, decodeDraft, DRAFT_KEY, MAX_POINTS } from './lib/workspace.js';
@@ -13,6 +15,11 @@
   let svg:SVGSVGElement, active:number|null=null, before:Stroke[]=[];
   let latex='', photo='', photoName='', notice='', runtime='Проверка среды…';
   let photoInput:HTMLInputElement;
+  let rawMode=false, rawLatex='', copyingMathML=false;
+  function toggleRaw(){if(!rawMode)rawLatex=latex;rawMode=!rawMode;}
+  function applyRaw(){if(!acceptsLatex(rawLatex)){notice='Выражение слишком длинное';return;}latex=rawLatex;rawMode=false;notice='Исходный LaTeX применён.';}
+  function editFormula(){if(active!==null)return;changeMode('keyboard');focus=false;rawMode=false;}
+  async function copyMathML(){if(!latex.trim()||copyingMathML)return;copyingMathML=true;try{const {convertLatexToMathMl}=await import('mathlive');const output=mathMLDocument(convertLatexToMathMl(latex));await navigator.clipboard.writeText(output);notice='MathML скопирован как текст.';}catch{notice='Не удалось преобразовать или скопировать MathML.';}finally{copyingMathML=false;}}
   let position='bottom', resultWidth=280, loaded=false, draftStatus='';
   let view=viewport(), work:HTMLElement, dragId:number|null=null, exporting=false;
   let pan:{x:number,y:number,scale:number,view:ReturnType<typeof viewport>}|null=null;
@@ -62,13 +69,13 @@
   function redo(){if(active!==null||!future.length)return;past=[...past,strokes];strokes=future.at(-1)!;future=future.slice(0,-1);}
   function clear(){if(active!==null||!strokes.length)return;past=[...past.slice(-49),strokes];strokes=[];future=[];}
   function key(e:KeyboardEvent){if(e.key==='Escape'){focus=false;menu=false;}if(mode!=='ink'||e.target instanceof HTMLInputElement||e.target instanceof HTMLTextAreaElement||!(e.ctrlKey||e.metaKey)||e.key.toLowerCase()!=='z')return;e.preventDefault();if(e.shiftKey)redo();else undo();}
-  function changeMode(m:Mode){if(active===null){mode=m;notice='';}}
+  function changeMode(m:Mode){if(active===null){mode=m;notice='';rawMode=false;}}
   function pickPhoto(e:Event){const f=(e.currentTarget as HTMLInputElement).files?.[0];if(!f)return;if(!['image/png','image/jpeg','image/webp'].includes(f.type)||f.size>20*1024*1024){notice='Выбери PNG, JPEG или WebP до 20 МБ.';return;}if(photo)URL.revokeObjectURL(photo);photo=URL.createObjectURL(f);photoName=f.name;notice='';}
   async function copy(){try{await navigator.clipboard.writeText(latex);notice='LaTeX скопирован.';}catch{notice='Не удалось скопировать. Выдели текст вручную.';}}
 </script>
 <svelte:window on:keydown={key}/>
 <div class:comfort class="app" data-theme={theme}>
-  <header><div class="brand"><span class="mark">∑</span> MathFlow <small>Native</small></div><span class="header-center">Рабочая область</span><span class="version">0.2 Workspace</span></header>
+  <header><div class="brand"><span class="mark">∑</span> MathFlow <small>Native</small></div><span class="header-center">Рабочая область</span><span class="version">0.3 Math Editor</span></header>
   <main>
     <div class="topbar">
       <div class="left-actions">
@@ -109,11 +116,15 @@
           <div class="view-actions"><button title="Уменьшить" aria-label="Уменьшить" disabled={view.zoom<=1||active!==null} on:click={()=>zoomBy(1/1.25)}>−</button><button title="Сбросить масштаб" disabled={active!==null} on:click={()=>view=viewport()}>{Math.round(view.zoom*100)}%</button><button title="Увеличить" aria-label="Увеличить" disabled={view.zoom>=4||active!==null} on:click={()=>zoomBy(1.25)}>+</button><button disabled={!strokes.length||exporting||active!==null} on:click={exportPng}>{exporting?'Экспорт…':'PNG'}</button></div>
         {:else if mode==='photo'}
           <div class="photo-area"><input type="file" accept="image/png,image/jpeg,image/webp" bind:this={photoInput} on:change={pickPhoto} hidden/>{#if photo}<img src={photo} alt="Загруженная формула"/><p>{photoName}</p>{:else}<h2>Добавить фотографию</h2><p>PNG, JPEG или WebP до 20 МБ</p>{/if}<button on:click={()=>photoInput.click()}>Выбрать изображение</button></div>
-        {:else}<div class="keyboard-area"><h2>Ввод LaTeX</h2><label for="latex">Математическое выражение</label><textarea id="latex" maxlength="100000" bind:value={latex} placeholder="Введите LaTeX…"></textarea><button class="primary" on:click={()=>{result=true;focus=false;}}>Показать исходный текст</button><p>Визуальный редактор MathLive будет подключён отдельно.</p></div>{/if}
+        {:else}<div class="keyboard-area math-workspace"><div class="editor-heading"><h2>Математическая формула</h2><button on:click={toggleRaw}>{rawMode?'Визуальный ввод':'Исходный LaTeX'}</button></div>
+          {#if rawMode}<label for="latex">Исходный LaTeX</label><textarea id="latex" maxlength="100000" bind:value={rawLatex} placeholder="Введите LaTeX…"></textarea><div class="editor-actions"><button class="primary" on:click={applyRaw}>Применить LaTeX</button><button on:click={()=>rawMode=false}>Отмена</button></div>
+          {:else}<MathEditor value={latex} onValue={v=>latex=v}/>{/if}
+          <div class="editor-actions"><button disabled={!latex.trim()} on:click={copy}>Копировать LaTeX</button><button disabled={!latex.trim()||copyingMathML} on:click={copyMathML}>Копировать MathML</button><button on:click={()=>{result=true;focus=false;}}>Показать результат</button></div>
+        </div>{/if}
         {#if mode!=='keyboard'}<div class="recognition"><button class="primary" disabled title="Подключение нейросети запланировано на этап 0.4">Распознать формулу</button><small>Распознавание пока недоступно</small></div>{/if}
       </section>
-      {#if result&&!focus}<aside class="floating side result" style:--result-width={`${resultWidth}px`}><div class="panel-head"><h2>Результат</h2><button aria-label="Закрыть результат" on:click={()=>result=false}>×</button></div><label class="panel-size">Ширина панели <input type="range" min="200" max="500" step="10" bind:value={resultWidth}/></label><p>Исходный LaTeX, введённый вручную:</p><pre>{latex||'Нет выражения'}</pre><button disabled={!latex} on:click={copy}>Копировать LaTeX</button><button disabled>Экспорт в Word</button></aside>{/if}
+      {#if result&&!focus}<aside class="floating side result" style:--result-width={`${resultWidth}px`}><div class="panel-head"><h2>Результат</h2><button aria-label="Закрыть результат" on:click={()=>result=false}>×</button></div><label class="panel-size">Ширина панели <input type="range" min="200" max="500" step="10" bind:value={resultWidth}/></label>{#if latex.trim()}<MathEditor value={latex} readonly={true}/>{:else}<p>Нет выражения</p>{/if}<details><summary>Исходный LaTeX</summary><pre>{latex||'Нет выражения'}</pre></details><button on:click={editFormula}>Редактировать формулу</button><button disabled={!latex.trim()} on:click={copy}>Копировать LaTeX</button><button disabled={!latex.trim()||copyingMathML} on:click={copyMathML}>Копировать MathML</button><button disabled>Экспорт в Word</button></aside>{/if}
     </div>
   </main>
-  <footer><span>{runtime}</span><span role="status">{notice||'Локальный режим · Без регистрации'}</span><span>{draftStatus||'Workspace'}</span></footer>
+  <footer><span>{runtime}</span><span role="status">{notice||'Локальный режим · Без регистрации'}</span><span>{draftStatus||'Math Editor'}</span></footer>
 </div>

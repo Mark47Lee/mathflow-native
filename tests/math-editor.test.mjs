@@ -1,0 +1,10 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {groups,acceptsLatex,MAX_LATEX,mathMLDocument} from '../src/lib/math-editor.js';
+test('keyboard categories and unique accessible labels',()=>{assert.equal(groups.length,3);for(const g of groups){assert.equal(new Set(g.keys.map(k=>k.name)).size,g.keys.length);assert.ok(g.keys.every(k=>k.label&&k.name&&k.latex));}});
+test('fraction and root contain editable placeholders',()=>{const keys=groups[1].keys;assert.equal(keys.find(k=>k.name==='Дробь').latex,'\\frac{#?}{#?}');assert.equal(keys.find(k=>k.name==='Квадратный корень').latex,'\\sqrt{#?}');});
+test('matrix has two rows and four placeholders',()=>{const m=groups[1].keys.find(k=>k.name.startsWith('Матрица')).latex;assert.equal(m.match(/#\?/g).length,4);assert.ok(m.includes('\\\\'));});
+test('latex input boundary and type',()=>{assert.ok(acceptsLatex(''));assert.ok(acceptsLatex('x'.repeat(MAX_LATEX)));assert.ok(!acceptsLatex('x'.repeat(MAX_LATEX+1)));assert.ok(!acceptsLatex(null));});
+test('MathML fragment wrapped with namespace',()=>assert.equal(mathMLDocument('<mi>x</mi>'),'<math xmlns="http://www.w3.org/1998/Math/MathML"><mi>x</mi></math>'));
+test('existing MathML root not duplicated',()=>{const s='<math xmlns="http://www.w3.org/1998/Math/MathML"><mi>x</mi></math>';assert.equal(mathMLDocument(s),s);});
+test('empty MathML rejected',()=>assert.throws(()=>mathMLDocument(' ')));
