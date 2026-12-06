@@ -7,3 +7,9 @@ src-tauri/gen/
 .env.*
 *.pem
 *.key
+
+# Local Python runtime, not distributed through Git.
+.venv/
+engine/.venv/
+__pycache__/
+*.pyc

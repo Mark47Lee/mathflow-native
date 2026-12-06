@@ -1,11 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use std::{fs::{self, OpenOptions}, io::Write, time::{SystemTime, UNIX_EPOCH}};
 use tauri::Manager;
+mod recognition;
 #[derive(serde::Serialize)]
 struct AppInfo { version: String, engine: &'static str }
 #[tauri::command]
 fn app_info() -> AppInfo {
-    AppInfo { version: env!("CARGO_PKG_VERSION").into(), engine: "not_configured" }
+    AppInfo { version: env!("CARGO_PKG_VERSION").into(), engine: "paddleocr_cpu" }
 }
 // Only writes a generated PNG to an application-owned directory. No caller-supplied paths.
 #[tauri::command]
@@ -27,7 +28,11 @@ fn export_ink_png(app: tauri::AppHandle, bytes: Vec<u8>) -> Result<String, Strin
 }
 fn main() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![app_info, export_ink_png])
-        .run(tauri::generate_context!())
-        .expect("MathFlow Native could not start");
+        .manage(recognition::Engine::default())
+        .invoke_handler(tauri::generate_handler![app_info, export_ink_png, recognition::recognition_status, recognition::recognize_formula, recognition::cancel_recognition])
+        .build(tauri::generate_context!())
+        .expect("MathFlow Native could not start")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) { app.state::<recognition::Engine>().shutdown(); }
+        });
 }

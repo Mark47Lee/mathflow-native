@@ -15,6 +15,55 @@
   let svg:SVGSVGElement, active:number|null=null, before:Stroke[]=[];
   let latex='', photo='', photoName='', notice='', runtime='Проверка среды…';
   let photoInput:HTMLInputElement;
+  type Recognition = {latex:string,model:string,load_seconds:number,inference_seconds:number};
+  const models=['PP-FormulaNet_plus-M','PP-FormulaNet_plus-S','PP-FormulaNet-S'];
+  let model=models[0], configured=false, recognizing=false, cancelRequested=false, sending=false;
+  let pending:Recognition|null=null;
+  let requestId='', requestSerial=0;
+  let recognitionMessage='Проверка движка…';
+  async function checkEngine(){
+    if(!isTauri()){recognitionMessage='Распознавание доступно в настольном приложении';return;}
+    try{const state=await invoke<{configured:boolean,busy:boolean}>('recognition_status');configured=state.configured;recognitionMessage=configured?'Движок подключён · модель загружается при запросе':'Укажи MATHFLOW_PYTHON и перезапусти приложение';}
+    catch{configured=false;recognitionMessage='Не удалось связаться с Rust';}
+  }
+  async function recognizeFormula(){
+    if(!configured||recognizing||active!==null||mode==='keyboard'||(mode==='ink'&&!strokes.length)||(mode==='photo'&&!photo))return;
+    recognizing=true;cancelRequested=false;pending=null;requestId=`${Date.now()}-${++requestSerial}`;
+    const inputMode=mode, selected=model, snapshot=strokes, photoUrl=photo;
+    recognitionMessage='Подготовка изображения…';
+    try{
+      const blob=inputMode==='ink'?await inkPng(snapshot):await photoPng(photoUrl);
+      if(cancelRequested)return;
+      const bytes=Array.from(new Uint8Array(await blob.arrayBuffer()));
+      if(cancelRequested)return;
+      if(bytes.length>16*1024*1024)throw new Error('PNG превышает 16 МБ');
+      recognitionMessage='Загрузка модели и распознавание…';sending=true;
+      const response=await invoke<Recognition>('recognize_formula',{bytes,model:selected,requestId});
+      if(cancelRequested)return;
+      if(!acceptsLatex(response.latex))throw new Error('Слишком длинный результат');
+      pending=response;result=true;focus=false;
+      recognitionMessage=`Готово: загрузка ${response.load_seconds.toFixed(1)} с · распознавание ${response.inference_seconds.toFixed(1)} с`;
+      notice='Проверь формулу перед применением.';
+    }catch(e){if(!cancelRequested){recognitionMessage='Ошибка распознавания';notice=String(e);}}
+    finally{recognizing=false;sending=false;if(cancelRequested){recognitionMessage='Распознавание отменено';notice='Предыдущая формула сохранена.';}}
+  }
+  async function cancelRecognition(){cancelRequested=true;recognitionMessage='Отмена…';if(sending){try{await invoke('cancel_recognition',{requestId});}catch(e){notice=String(e);}}}
+  function acceptRecognition(){if(!pending)return;latex=pending.latex;pending=null;rawMode=false;notice='Результат принят. Можно редактировать и копировать.';}
+  async function photoPng(url:string):Promise<Blob>{
+    const img=new Image();img.src=url;await img.decode();
+    if(!img.naturalWidth||!img.naturalHeight)throw new Error('Пустое изображение');
+    const scale=Math.min(1,3000/Math.max(img.naturalWidth,img.naturalHeight));
+    const canvas=document.createElement('canvas');canvas.width=Math.max(1,Math.round(img.naturalWidth*scale));canvas.height=Math.max(1,Math.round(img.naturalHeight*scale));
+    const ctx=canvas.getContext('2d');if(!ctx)throw new Error('Canvas недоступен');ctx.fillStyle='#ffffff';ctx.fillRect(0,0,canvas.width,canvas.height);ctx.drawImage(img,0,0,canvas.width,canvas.height);
+    return pngBlob(canvas);
+  }
+  function pngBlob(canvas:HTMLCanvasElement):Promise<Blob>{return new Promise((resolve,reject)=>canvas.toBlob(b=>b?resolve(b):reject(new Error('PNG недоступен')),'image/png'));}
+  async function inkPng(source:Stroke[]):Promise<Blob>{
+    const bounds=inkBounds(source);if(!bounds)throw new Error('Холст пуст');
+    const canvas=document.createElement('canvas');canvas.width=bounds.width*2;canvas.height=bounds.height*2;const ctx=canvas.getContext('2d');if(!ctx)throw new Error('Canvas недоступен');ctx.fillStyle='#ffffff';ctx.fillRect(0,0,canvas.width,canvas.height);ctx.scale(2,2);ctx.translate(-bounds.x,-bounds.y);ctx.strokeStyle='#000000';ctx.fillStyle='#000000';ctx.lineCap='round';ctx.lineJoin='round';
+    for(const stroke of source){const [first,...rest]=stroke.points;ctx.lineWidth=stroke.width;ctx.beginPath();if(!rest.length){ctx.arc(first.x,first.y,stroke.width/2,0,2*Math.PI);ctx.fill();}else{ctx.moveTo(first.x,first.y);for(const p of rest)ctx.lineTo(p.x,p.y);ctx.stroke();}}
+    return pngBlob(canvas);
+  }
   let rawMode=false, rawLatex='', copyingMathML=false;
   function toggleRaw(){if(!rawMode)rawLatex=latex;rawMode=!rawMode;}
   function applyRaw(){if(!acceptsLatex(rawLatex)){notice='Выражение слишком длинное';return;}latex=rawLatex;rawMode=false;notice='Исходный LaTeX применён.';}
@@ -36,7 +85,7 @@
       if(d){strokes=d.strokes;latex=d.latex;theme=d.theme as Theme;background=d.background;position=d.position;comfort=d.comfort;width=d.width;resultWidth=d.resultWidth;draftStatus='Черновик восстановлен';}
       else if(raw)notice='Старый черновик не удалось восстановить.';
     }catch{draftStatus='Хранилище недоступно';}
-    loaded=true;window.addEventListener('pagehide',flush);
+    loaded=true;window.addEventListener('pagehide',flush);void checkEngine();
     if(isTauri()) invoke<{version:string,engine:string}>('app_info').then(info=>runtime=`Rust IPC · ${info.version}`).catch(()=>runtime='Rust IPC: ошибка связи');
     else runtime='Предпросмотр в браузере';
     return ()=>{flush();window.removeEventListener('pagehide',flush);if(photo)URL.revokeObjectURL(photo);};
@@ -59,9 +108,7 @@
   function dockStart(e:PointerEvent){if(e.button!==0||active!==null)return;dragId=e.pointerId;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);}
   function dockEnd(e:PointerEvent){if(dragId!==e.pointerId)return;dragId=null;if(e.type==='pointerup')position=dockAt(e.clientX,e.clientY,work.getBoundingClientRect()) as string;}
   async function exportPng(){if(exporting||active!==null)return;const bounds=inkBounds(strokes);if(!bounds)return;exporting=true;
-    try{const canvas=document.createElement('canvas');canvas.width=bounds.width*2;canvas.height=bounds.height*2;const ctx=canvas.getContext('2d');if(!ctx)throw new Error('Canvas недоступен');ctx.fillStyle='#ffffff';ctx.fillRect(0,0,canvas.width,canvas.height);ctx.scale(2,2);ctx.translate(-bounds.x,-bounds.y);ctx.strokeStyle='#000000';ctx.fillStyle='#000000';ctx.lineCap='round';ctx.lineJoin='round';
-      for(const stroke of strokes){const [first,...rest]=stroke.points;ctx.lineWidth=stroke.width;ctx.beginPath();if(!rest.length){ctx.arc(first.x,first.y,stroke.width/2,0,2*Math.PI);ctx.fill();}else{ctx.moveTo(first.x,first.y);for(const p of rest)ctx.lineTo(p.x,p.y);ctx.stroke();}}
-      const blob=await new Promise<Blob>((resolve,reject)=>canvas.toBlob(b=>b?resolve(b):reject(new Error('PNG недоступен')),'image/png'));
+    try{const blob=await inkPng(strokes);
       if(isTauri()){const path=await invoke<string>('export_ink_png',{bytes:Array.from(new Uint8Array(await blob.arrayBuffer()))});notice=`PNG сохранён: ${path}`;}
       else{const url=URL.createObjectURL(blob);const link=document.createElement('a');link.href=url;link.download='formula.png';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);notice='PNG подготовлен для скачивания.';}
     }catch(e){notice=`Ошибка экспорта: ${String(e)}`;}finally{exporting=false;}}
@@ -75,7 +122,7 @@
 </script>
 <svelte:window on:keydown={key}/>
 <div class:comfort class="app" data-theme={theme}>
-  <header><div class="brand"><span class="mark">∑</span> MathFlow <small>Native</small></div><span class="header-center">Рабочая область</span><span class="version">0.3 Math Editor</span></header>
+  <header><div class="brand"><span class="mark">∑</span> MathFlow <small>Native</small></div><span class="header-center">Рабочая область</span><span class="version">0.4 Recognition</span></header>
   <main>
     <div class="topbar">
       <div class="left-actions">
@@ -87,9 +134,9 @@
         <button class:active={mode==='photo'} aria-pressed={mode==='photo'} on:click={()=>changeMode('photo')}>Фото</button>
         <button class:active={mode==='keyboard'} aria-pressed={mode==='keyboard'} on:click={()=>changeMode('keyboard')}>Клавиатура</button>
       </nav>
-      <div class="right-actions"><button class="square" title="Результат" aria-label="Результат" aria-pressed={result&&!focus} on:click={()=>{result=!result;focus=false;}}><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg></button><span class="status"><i></i> Движок не подключён</span><button class="square" aria-label="Режим концентрации" title="Режим концентрации" aria-pressed={focus} on:click={()=>{focus=!focus;menu=false;}}><svg viewBox="0 0 24 24"><path d="M9 3H3v6m12-6h6v6M3 15v6h6m12-6v6h-6"/></svg></button></div>
+      <div class="right-actions"><button class="square" title="Результат" aria-label="Результат" aria-pressed={result&&!focus} on:click={()=>{result=!result;focus=false;}}><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg></button><span class="status" class:configured><i></i> {recognizing?'Распознавание…':configured?'Движок подключён':'Движок не подключён'}</span><button class="square" aria-label="Режим концентрации" title="Режим концентрации" aria-pressed={focus} on:click={()=>{focus=!focus;menu=false;}}><svg viewBox="0 0 24 24"><path d="M9 3H3v6m12-6h6v6M3 15v6h6m12-6v6h-6"/></svg></button></div>
     </div>
-    {#if menu}<section class="floating settings" aria-label="Настройки"><h2>Настройки</h2><label>Тема <select value={theme} on:change={e=>setTheme(e.currentTarget.value as Theme)}><option value="system">Системная</option><option value="light">Светлая</option><option value="dark">Тёмная</option></select></label><label>Фон <select bind:value={background}><option value="dots">Точки</option><option value="grid">Клетка</option><option value="blank">Чистый лист</option></select></label><label>Положение инструментов <select bind:value={position}><option value="bottom">Снизу</option><option value="top">Сверху</option><option value="left">Слева</option><option value="right">Справа</option></select></label><label class="check"><input type="checkbox" bind:checked={comfort}/> Удобный режим</label><button on:click={()=>menu=false}>Закрыть</button></section>{/if}
+    {#if menu}<section class="floating settings" aria-label="Настройки"><h2>Настройки</h2><label>Модель распознавания <select bind:value={model} disabled={recognizing}>{#each models as name}<option value={name}>{name}</option>{/each}</select></label><p class="engine-note">{recognitionMessage}</p><label>Тема <select value={theme} on:change={e=>setTheme(e.currentTarget.value as Theme)}><option value="system">Системная</option><option value="light">Светлая</option><option value="dark">Тёмная</option></select></label><label>Фон <select bind:value={background}><option value="dots">Точки</option><option value="grid">Клетка</option><option value="blank">Чистый лист</option></select></label><label>Положение инструментов <select bind:value={position}><option value="bottom">Снизу</option><option value="top">Сверху</option><option value="left">Слева</option><option value="right">Справа</option></select></label><label class="check"><input type="checkbox" bind:checked={comfort}/> Удобный режим</label><button on:click={()=>menu=false}>Закрыть</button></section>{/if}
     <div class="workspace">
       {#if library&&!focus}<aside class="floating side library"><div class="panel-head"><h2>Мои формулы</h2><button aria-label="Закрыть библиотеку" on:click={()=>library=false}>×</button></div><p>Библиотека появится на этапе SQLite. Пока сохранение формул не реализовано.</p></aside>{/if}
       <section class="work" class:dock-left={mode==='ink'&&position==='left'} class:dock-right={mode==='ink'&&position==='right'} bind:this={work} aria-label="Рабочий холст">
@@ -121,10 +168,10 @@
           {:else}<MathEditor value={latex} onValue={v=>latex=v}/>{/if}
           <div class="editor-actions"><button disabled={!latex.trim()} on:click={copy}>Копировать LaTeX</button><button disabled={!latex.trim()||copyingMathML} on:click={copyMathML}>Копировать MathML</button><button on:click={()=>{result=true;focus=false;}}>Показать результат</button></div>
         </div>{/if}
-        {#if mode!=='keyboard'}<div class="recognition"><button class="primary" disabled title="Подключение нейросети запланировано на этап 0.4">Распознать формулу</button><small>Распознавание пока недоступно</small></div>{/if}
+        {#if mode!=='keyboard'||recognizing}<div class="recognition"><div class="recognition-actions">{#if recognizing}<button on:click={cancelRecognition} disabled={cancelRequested}>Отменить</button>{:else}<button class="primary" disabled={!configured||active!==null||(mode==='ink'&&!strokes.length)||(mode==='photo'&&!photo)||mode==='keyboard'} on:click={recognizeFormula}>Распознать формулу</button>{/if}</div><small role="status">{recognitionMessage}</small></div>{/if}
       </section>
-      {#if result&&!focus}<aside class="floating side result" style:--result-width={`${resultWidth}px`}><div class="panel-head"><h2>Результат</h2><button aria-label="Закрыть результат" on:click={()=>result=false}>×</button></div><label class="panel-size">Ширина панели <input type="range" min="200" max="500" step="10" bind:value={resultWidth}/></label>{#if latex.trim()}<MathEditor value={latex} readonly={true}/>{:else}<p>Нет выражения</p>{/if}<details><summary>Исходный LaTeX</summary><pre>{latex||'Нет выражения'}</pre></details><button on:click={editFormula}>Редактировать формулу</button><button disabled={!latex.trim()} on:click={copy}>Копировать LaTeX</button><button disabled={!latex.trim()||copyingMathML} on:click={copyMathML}>Копировать MathML</button><button disabled>Экспорт в Word</button></aside>{/if}
+      {#if result&&!focus}<aside class="floating side result" style:--result-width={`${resultWidth}px`}><div class="panel-head"><h2>Результат</h2><button aria-label="Закрыть результат" on:click={()=>result=false}>×</button></div><label class="panel-size">Ширина панели <input type="range" min="200" max="500" step="10" bind:value={resultWidth}/></label>{#if pending}<p class="engine-note">Новый результат · {pending.model}</p><MathEditor value={pending.latex} readonly={true}/><details><summary>Распознанный LaTeX</summary><pre>{pending.latex}</pre></details><button class="primary" on:click={acceptRecognition}>Принять результат</button><button on:click={()=>{pending=null;notice='Новый результат отклонён.';}}>Отклонить</button><p class="engine-note">Проверь символы и структуру. Нейросеть может ошибаться.</p>{:else}{#if latex.trim()}<MathEditor value={latex} readonly={true}/>{:else}<p>Нет выражения</p>{/if}<details><summary>Исходный LaTeX</summary><pre>{latex||'Нет выражения'}</pre></details><button on:click={editFormula}>Редактировать формулу</button><button disabled={!latex.trim()} on:click={copy}>Копировать LaTeX</button><button disabled={!latex.trim()||copyingMathML} on:click={copyMathML}>Копировать MathML</button><button disabled>Экспорт в Word</button>{/if}</aside>{/if}
     </div>
   </main>
-  <footer><span>{runtime}</span><span role="status">{notice||'Локальный режим · Без регистрации'}</span><span>{draftStatus||'Math Editor'}</span></footer>
+  <footer><span>{runtime}</span><span role="status">{notice||'Локальный режим · Без регистрации'}</span><span>{draftStatus||'Recognition'}</span></footer>
 </div>

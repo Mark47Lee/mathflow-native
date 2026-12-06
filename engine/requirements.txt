@@ -1,0 +1,5 @@
+# Versions used in the earlier MathFlow CPU benchmark.
+paddlepaddle==3.2.0
+paddleocr==3.2.0
+paddlex==3.2.1
+Pillow==13.0.0
