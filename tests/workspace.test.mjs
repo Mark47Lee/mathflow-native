@@ -1,0 +1,12 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {viewport,zoomAt,dockAt,inkBounds,decodeDraft} from '../src/lib/workspace.js';
+test('viewport clamps zoom and pan to paper',()=>{assert.deepEqual(viewport(20,9999,-50),{zoom:4,x:900,y:0,width:300,height:190});assert.equal(viewport(0,100,100).x,0)});
+test('zoom preserves anchor away from edge',()=>{const p={x:600,y:380};const v=zoomAt(viewport(),2,p);assert.equal(v.x,300);assert.equal(v.y,190);assert.equal(v.width,600)});
+test('zoom out resets pan',()=>assert.deepEqual(zoomAt(viewport(3,250,200),1),viewport()));
+test('dock picks closest side',()=>{const r={top:0,bottom:400,left:0,right:600};assert.equal(dockAt(5,200,r),'left');assert.equal(dockAt(300,390,r),'bottom');assert.equal(dockAt(300,5,r),'top');assert.equal(dockAt(595,200,r),'right')});
+test('PNG bounds include single dot and width',()=>assert.deepEqual(inkBounds([{width:4,points:[{x:0,y:0}]}]),{x:-26,y:-26,width:52,height:52}));
+test('bounds of empty ink',()=>assert.equal(inkBounds([]),null));
+const draft={version:1,strokes:[{width:4,points:[{x:50,y:80}]}],latex:'x^2',theme:'dark',position:'left',comfort:true,resultWidth:999};
+test('draft round trip and defaults',()=>{const d=decodeDraft(JSON.stringify(draft));assert.deepEqual(d.strokes,draft.strokes);assert.equal(d.latex,'x^2');assert.equal(d.resultWidth,500);assert.equal(d.background,'dots');assert.equal(d.position,'left')});
+test('draft rejects corrupted data',()=>{for(const d of ['{',JSON.stringify({...draft,version:2}),JSON.stringify({...draft,strokes:[{width:4,points:[{x:1201,y:0}]}]}),JSON.stringify({...draft,strokes:[{width:0,points:[{x:1,y:1}]}]})])assert.equal(decodeDraft(d),null)});

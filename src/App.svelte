@@ -2,39 +2,73 @@
   import { onMount } from 'svelte';
   import { invoke, isTauri } from '@tauri-apps/api/core';
   import { pathFor, eraseAt, bounded } from './lib/ink.js';
+  import { viewport, zoomAt, dockAt, inkBounds, decodeDraft, DRAFT_KEY, MAX_POINTS } from './lib/workspace.js';
   type Point = {x:number,y:number};
   type Stroke = {points:Point[],width:number};
   type Mode = 'ink'|'photo'|'keyboard';
   type Theme = 'system'|'light'|'dark';
   let mode:Mode = 'ink', theme:Theme = 'system';
   let background = 'dots', comfort = false, menu = false, library = false, result = false, focus = false;
-  let tool:'pen'|'eraser'='pen', width=4, strokes:Stroke[] = [], past:Stroke[][] = [], future:Stroke[][] = [];
+  let tool:'pen'|'eraser'|'hand'='pen', width=4, strokes:Stroke[] = [], past:Stroke[][] = [], future:Stroke[][] = [];
   let svg:SVGSVGElement, active:number|null=null, before:Stroke[]=[];
   let latex='', photo='', photoName='', notice='', runtime='Проверка среды…';
   let photoInput:HTMLInputElement;
-  let position='bottom';
+  let position='bottom', resultWidth=280, loaded=false, draftStatus='';
+  let view=viewport(), work:HTMLElement, dragId:number|null=null, exporting=false;
+  let pan:{x:number,y:number,scale:number,view:ReturnType<typeof viewport>}|null=null;
+  let saveTimer:ReturnType<typeof setTimeout>|undefined;
+  let pointCount=0;
+  $: pointCount=strokes.reduce((n,s)=>n+s.points.length,0);
+  $: if(loaded && active===null) queueSave({version:1,strokes,latex,theme,background,position,comfort,width,resultWidth});
+  function queueSave(data:object){clearTimeout(saveTimer);saveTimer=setTimeout(()=>writeDraft(data),350);}
+  function writeDraft(data:object){try{localStorage.setItem(DRAFT_KEY,JSON.stringify(data));draftStatus='Черновик сохранён';}catch{draftStatus='Не удалось сохранить черновик';}}
+  function flush(){clearTimeout(saveTimer);if(loaded)writeDraft({version:1,strokes:active!==null&&!pan?before:strokes,latex,theme,background,position,comfort,width,resultWidth});}
   onMount(()=>{
-    try {const t=localStorage.getItem('mf-native-theme'); if(t==='light'||t==='dark'||t==='system')theme=t;}catch{}
+    try {const t=localStorage.getItem('mf-native-theme'); if(t==='light'||t==='dark'||t==='system')theme=t;
+      const raw=localStorage.getItem(DRAFT_KEY), d=decodeDraft(raw);
+      if(d){strokes=d.strokes;latex=d.latex;theme=d.theme as Theme;background=d.background;position=d.position;comfort=d.comfort;width=d.width;resultWidth=d.resultWidth;draftStatus='Черновик восстановлен';}
+      else if(raw)notice='Старый черновик не удалось восстановить.';
+    }catch{draftStatus='Хранилище недоступно';}
+    loaded=true;window.addEventListener('pagehide',flush);
     if(isTauri()) invoke<{version:string,engine:string}>('app_info').then(info=>runtime=`Rust IPC · ${info.version}`).catch(()=>runtime='Rust IPC: ошибка связи');
     else runtime='Предпросмотр в браузере';
-    return ()=>{if(photo)URL.revokeObjectURL(photo);};
+    return ()=>{flush();window.removeEventListener('pagehide',flush);if(photo)URL.revokeObjectURL(photo);};
   });
-  function setTheme(t:Theme){theme=t;try{localStorage.setItem('mf-native-theme',t);}catch{}}
-  function point(e:PointerEvent):Point|null {const matrix=svg.getScreenCTM();if(!matrix)return null;const p=new DOMPoint(e.clientX,e.clientY).matrixTransform(matrix.inverse());return bounded(p);}
-  function begin(e:PointerEvent){if(active!==null||e.button!==0)return; const p=point(e);if(!p)return;active=e.pointerId;before=strokes;svg.setPointerCapture(e.pointerId);if(tool==='pen')strokes=[...strokes,{points:[p],width}];else strokes=eraseAt(strokes,p);}
-  function move(e:PointerEvent){if(e.pointerId!==active)return; const p=point(e);if(!p)return;if(tool==='eraser'){strokes=eraseAt(strokes,p);return;}const last=strokes.at(-1);if(!last)return;strokes=[...strokes.slice(0,-1),{...last,points:[...last.points,p]}];}
-  function finish(e:PointerEvent){if(e.pointerId!==active)return;active=null;if(strokes!==before){past=[...past.slice(-49),before];future=[];}if(svg.hasPointerCapture(e.pointerId))svg.releasePointerCapture(e.pointerId);}
+  function setTheme(t:Theme){theme=t;}
+  function rawPoint(e:PointerEvent|WheelEvent):Point|null {const matrix=svg?.getScreenCTM();if(!matrix)return null;const p=new DOMPoint(e.clientX,e.clientY).matrixTransform(matrix.inverse());return {x:p.x,y:p.y};}
+  function point(e:PointerEvent):Point|null {const p=rawPoint(e);return p?bounded(p):null;}
+  function begin(e:PointerEvent){if(active!==null||!(e.button===0||e.button===1))return;const raw=rawPoint(e);if(!raw)return;
+    if(tool==='hand'||e.button===1){const matrix=svg.getScreenCTM();if(!matrix||!matrix.a)return;active=e.pointerId;before=strokes;pan={x:e.clientX,y:e.clientY,scale:matrix.a,view};svg.setPointerCapture(e.pointerId);e.preventDefault();return;}
+    if(raw.x<0||raw.x>1200||raw.y<0||raw.y>760)return;
+    if(tool==='pen'&&(pointCount>=MAX_POINTS||strokes.length>=5000)){notice='Холст заполнен. Экспортируй рисунок или очисти его.';return;}
+    active=e.pointerId;before=strokes;svg.setPointerCapture(e.pointerId);if(tool==='pen')strokes=[...strokes,{points:[bounded(raw)],width}];else strokes=eraseAt(strokes,bounded(raw));}
+  function move(e:PointerEvent){if(e.pointerId!==active)return;if(pan){view=viewport(pan.view.zoom,pan.view.x-(e.clientX-pan.x)/pan.scale,pan.view.y-(e.clientY-pan.y)/pan.scale);return;}
+    const p=point(e);if(!p)return;if(tool==='eraser'){const next=eraseAt(strokes,p);if(next.length!==strokes.length)strokes=next;return;}const last=strokes.at(-1);if(!last||pointCount>=MAX_POINTS)return;
+    const previous=last.points.at(-1)!;if(Math.hypot(p.x-previous.x,p.y-previous.y)<0.35)return;
+    strokes=[...strokes.slice(0,-1),{...last,points:[...last.points,p]}];}
+  function finish(e:PointerEvent){if(e.pointerId!==active)return;active=null;pan=null;if(strokes!==before){past=[...past.slice(-49),before];future=[];}if(svg.hasPointerCapture(e.pointerId))svg.releasePointerCapture(e.pointerId);}
+  function zoomBy(factor:number){if(active===null)view=zoomAt(view,view.zoom*factor);}
+  function wheel(e:WheelEvent){if(active!==null||!(e.ctrlKey||e.metaKey))return;e.preventDefault();const anchor=rawPoint(e);if(anchor)view=zoomAt(view,view.zoom*(e.deltaY<0?1.15:1/1.15),anchor);}
+  function dockStart(e:PointerEvent){if(e.button!==0||active!==null)return;dragId=e.pointerId;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);}
+  function dockEnd(e:PointerEvent){if(dragId!==e.pointerId)return;dragId=null;if(e.type==='pointerup')position=dockAt(e.clientX,e.clientY,work.getBoundingClientRect()) as string;}
+  async function exportPng(){if(exporting||active!==null)return;const bounds=inkBounds(strokes);if(!bounds)return;exporting=true;
+    try{const canvas=document.createElement('canvas');canvas.width=bounds.width*2;canvas.height=bounds.height*2;const ctx=canvas.getContext('2d');if(!ctx)throw new Error('Canvas недоступен');ctx.fillStyle='#ffffff';ctx.fillRect(0,0,canvas.width,canvas.height);ctx.scale(2,2);ctx.translate(-bounds.x,-bounds.y);ctx.strokeStyle='#000000';ctx.fillStyle='#000000';ctx.lineCap='round';ctx.lineJoin='round';
+      for(const stroke of strokes){const [first,...rest]=stroke.points;ctx.lineWidth=stroke.width;ctx.beginPath();if(!rest.length){ctx.arc(first.x,first.y,stroke.width/2,0,2*Math.PI);ctx.fill();}else{ctx.moveTo(first.x,first.y);for(const p of rest)ctx.lineTo(p.x,p.y);ctx.stroke();}}
+      const blob=await new Promise<Blob>((resolve,reject)=>canvas.toBlob(b=>b?resolve(b):reject(new Error('PNG недоступен')),'image/png'));
+      if(isTauri()){const path=await invoke<string>('export_ink_png',{bytes:Array.from(new Uint8Array(await blob.arrayBuffer()))});notice=`PNG сохранён: ${path}`;}
+      else{const url=URL.createObjectURL(blob);const link=document.createElement('a');link.href=url;link.download='formula.png';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);notice='PNG подготовлен для скачивания.';}
+    }catch(e){notice=`Ошибка экспорта: ${String(e)}`;}finally{exporting=false;}}
   function undo(){if(active!==null||!past.length)return;future=[...future,strokes];strokes=past.at(-1)!;past=past.slice(0,-1);}
   function redo(){if(active!==null||!future.length)return;past=[...past,strokes];strokes=future.at(-1)!;future=future.slice(0,-1);}
   function clear(){if(active!==null||!strokes.length)return;past=[...past.slice(-49),strokes];strokes=[];future=[];}
-  function key(e:KeyboardEvent){if(mode!=='ink'||e.target instanceof HTMLInputElement||e.target instanceof HTMLTextAreaElement||!(e.ctrlKey||e.metaKey)||e.key.toLowerCase()!=='z')return;e.preventDefault();if(e.shiftKey)redo();else undo();}
+  function key(e:KeyboardEvent){if(e.key==='Escape'){focus=false;menu=false;}if(mode!=='ink'||e.target instanceof HTMLInputElement||e.target instanceof HTMLTextAreaElement||!(e.ctrlKey||e.metaKey)||e.key.toLowerCase()!=='z')return;e.preventDefault();if(e.shiftKey)redo();else undo();}
   function changeMode(m:Mode){if(active===null){mode=m;notice='';}}
   function pickPhoto(e:Event){const f=(e.currentTarget as HTMLInputElement).files?.[0];if(!f)return;if(!['image/png','image/jpeg','image/webp'].includes(f.type)||f.size>20*1024*1024){notice='Выбери PNG, JPEG или WebP до 20 МБ.';return;}if(photo)URL.revokeObjectURL(photo);photo=URL.createObjectURL(f);photoName=f.name;notice='';}
   async function copy(){try{await navigator.clipboard.writeText(latex);notice='LaTeX скопирован.';}catch{notice='Не удалось скопировать. Выдели текст вручную.';}}
 </script>
 <svelte:window on:keydown={key}/>
 <div class:comfort class="app" data-theme={theme}>
-  <header><div class="brand"><span class="mark">∑</span> MathFlow <small>Native</small></div><span class="header-center">Рабочая область</span><span class="version">0.1 Foundation</span></header>
+  <header><div class="brand"><span class="mark">∑</span> MathFlow <small>Native</small></div><span class="header-center">Рабочая область</span><span class="version">0.2 Workspace</span></header>
   <main>
     <div class="topbar">
       <div class="left-actions">
@@ -46,36 +80,40 @@
         <button class:active={mode==='photo'} aria-pressed={mode==='photo'} on:click={()=>changeMode('photo')}>Фото</button>
         <button class:active={mode==='keyboard'} aria-pressed={mode==='keyboard'} on:click={()=>changeMode('keyboard')}>Клавиатура</button>
       </nav>
-      <div class="right-actions"><span class="status"><i></i> Движок не подключён</span><button class="square" aria-label="Режим концентрации" title="Режим концентрации" aria-pressed={focus} on:click={()=>{focus=!focus;menu=false;}}><svg viewBox="0 0 24 24"><path d="M9 3H3v6m12-6h6v6M3 15v6h6m12-6v6h-6"/></svg></button></div>
+      <div class="right-actions"><button class="square" title="Результат" aria-label="Результат" aria-pressed={result&&!focus} on:click={()=>{result=!result;focus=false;}}><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg></button><span class="status"><i></i> Движок не подключён</span><button class="square" aria-label="Режим концентрации" title="Режим концентрации" aria-pressed={focus} on:click={()=>{focus=!focus;menu=false;}}><svg viewBox="0 0 24 24"><path d="M9 3H3v6m12-6h6v6M3 15v6h6m12-6v6h-6"/></svg></button></div>
     </div>
-    {#if menu}<section class="floating settings" aria-label="Настройки"><h2>Настройки</h2><label>Тема <select value={theme} on:change={e=>setTheme(e.currentTarget.value as Theme)}><option value="system">Системная</option><option value="light">Светлая</option><option value="dark">Тёмная</option></select></label><label>Фон <select bind:value={background}><option value="dots">Точки</option><option value="grid">Клетка</option><option value="blank">Чистый лист</option></select></label><label>Положение инструментов <select bind:value={position}><option value="bottom">Снизу</option><option value="top">Сверху</option></select></label><label class="check"><input type="checkbox" bind:checked={comfort}/> Удобный режим</label><button on:click={()=>menu=false}>Закрыть</button></section>{/if}
+    {#if menu}<section class="floating settings" aria-label="Настройки"><h2>Настройки</h2><label>Тема <select value={theme} on:change={e=>setTheme(e.currentTarget.value as Theme)}><option value="system">Системная</option><option value="light">Светлая</option><option value="dark">Тёмная</option></select></label><label>Фон <select bind:value={background}><option value="dots">Точки</option><option value="grid">Клетка</option><option value="blank">Чистый лист</option></select></label><label>Положение инструментов <select bind:value={position}><option value="bottom">Снизу</option><option value="top">Сверху</option><option value="left">Слева</option><option value="right">Справа</option></select></label><label class="check"><input type="checkbox" bind:checked={comfort}/> Удобный режим</label><button on:click={()=>menu=false}>Закрыть</button></section>{/if}
     <div class="workspace">
       {#if library&&!focus}<aside class="floating side library"><div class="panel-head"><h2>Мои формулы</h2><button aria-label="Закрыть библиотеку" on:click={()=>library=false}>×</button></div><p>Библиотека появится на этапе SQLite. Пока сохранение формул не реализовано.</p></aside>{/if}
-      <section class="work" aria-label="Рабочий холст">
+      <section class="work" class:dock-left={mode==='ink'&&position==='left'} class:dock-right={mode==='ink'&&position==='right'} bind:this={work} aria-label="Рабочий холст">
         {#if mode==='ink'}
           <div class="board {background}">
-            <svg class="drawing" role="img" aria-label="Холст рукописного ввода" viewBox="0 0 1200 760" bind:this={svg} on:pointerdown={begin} on:pointermove={move} on:pointerup={finish} on:pointercancel={finish} on:lostpointercapture={finish}>
+            <svg class="drawing" role="img" aria-label="Холст рукописного ввода" class:hand={tool==='hand'} viewBox={`${view.x} ${view.y} ${view.width} ${view.height}`} bind:this={svg} on:wheel|nonpassive={wheel} on:pointerdown={begin} on:pointermove={move} on:pointerup={finish} on:pointercancel={finish} on:lostpointercapture={finish}>
+              <rect x="0" y="0" width="1200" height="760" fill="none" stroke="var(--line)" stroke-width="1" vector-effect="non-scaling-stroke" pointer-events="none"/>
               {#each strokes as stroke}<path d={pathFor(stroke.points)} stroke-width={stroke.width} stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round"/>{/each}
             </svg>
             {#if !strokes.length}<div class="hint">Напишите формулу<br/><small>Мышью, пальцем или пером</small></div>{/if}
           </div>
           <div class="tools-wrap" class:at-top={position==='top'}>
             <div class="floating tools" aria-label="Инструменты рисования">
-              <button class:active={tool==='pen'} aria-pressed={tool==='pen'} title="Перо" aria-label="Перо" on:click={()=>tool='pen'}><svg viewBox="0 0 24 24"><path d="m4 16 12-12 4 4L8 20H4v-4m9-9 4 4"/></svg>{#if comfort}<span>Перо</span>{/if}</button>
-              <button class:active={tool==='eraser'} aria-pressed={tool==='eraser'} title="Ластик (целый штрих)" aria-label="Ластик" on:click={()=>tool='eraser'}><svg viewBox="0 0 24 24"><path d="m3 14 10-11 8 8-9 10H9zM7 10l10 10M12 21h9"/></svg>{#if comfort}<span>Ластик</span>{/if}</button>
+              <button class="grip" title="Перетащи к краю холста или выбери сторону в настройках" aria-label="Переместить панель" on:pointerdown={dockStart} on:pointerup={dockEnd} on:pointercancel={dockEnd} on:lostpointercapture={dockEnd} on:click={e=>{if(e.detail===0&&active===null)position=({bottom:'left',left:'top',top:'right',right:'bottom'} as Record<string,string>)[position]||'bottom';}}><svg viewBox="0 0 24 24"><path d="M9 5h.1M15 5h.1M9 12h.1M15 12h.1M9 19h.1M15 19h.1" stroke-width="3"/></svg></button>
+              <button class:active={tool==='pen'} aria-pressed={tool==='pen'} disabled={active!==null} title="Перо" aria-label="Перо" on:click={()=>tool='pen'}><svg viewBox="0 0 24 24"><path d="m4 16 12-12 4 4L8 20H4v-4m9-9 4 4"/></svg>{#if comfort}<span>Перо</span>{/if}</button>
+              <button class:active={tool==='eraser'} aria-pressed={tool==='eraser'} disabled={active!==null} title="Ластик (целый штрих)" aria-label="Ластик" on:click={()=>tool='eraser'}><svg viewBox="0 0 24 24"><path d="m3 14 10-11 8 8-9 10H9zM7 10l10 10M12 21h9"/></svg>{#if comfort}<span>Ластик</span>{/if}</button>
+              <button class:active={tool==='hand'} aria-pressed={tool==='hand'} disabled={active!==null} title="Переместить холст" aria-label="Переместить холст" on:click={()=>tool='hand'}><svg viewBox="0 0 24 24"><path d="M8 12V6a2 2 0 0 1 4 0v5-7a2 2 0 0 1 4 0v7-4a2 2 0 0 1 4 0v8a7 7 0 0 1-7 7h-1a7 7 0 0 1-6-4l-3-5a2 2 0 0 1 3-2l2 2"/></svg></button>
               <span class="separator"></span><button title="Отменить (Ctrl+Z)" aria-label="Отменить" disabled={!past.length} on:click={undo}><svg viewBox="0 0 24 24"><path d="m8 5-5 5 5 5m-5-5h10a7 7 0 0 1 7 7"/></svg></button>
               <button title="Повторить (Ctrl+Shift+Z)" aria-label="Повторить" disabled={!future.length} on:click={redo}><svg viewBox="0 0 24 24"><path d="m16 5 5 5-5 5m5-5H11a7 7 0 0 0-7 7"/></svg></button><span class="separator"></span>
               <label class="thickness" title="Толщина линии"><span>Толщина</span><input type="range" min="2" max="12" step="1" bind:value={width} aria-label="Толщина линии"/></label>
               <button title="Очистить" aria-label="Очистить" disabled={!strokes.length} on:click={clear}><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
             </div>
           </div>
+          <div class="view-actions"><button title="Уменьшить" aria-label="Уменьшить" disabled={view.zoom<=1||active!==null} on:click={()=>zoomBy(1/1.25)}>−</button><button title="Сбросить масштаб" disabled={active!==null} on:click={()=>view=viewport()}>{Math.round(view.zoom*100)}%</button><button title="Увеличить" aria-label="Увеличить" disabled={view.zoom>=4||active!==null} on:click={()=>zoomBy(1.25)}>+</button><button disabled={!strokes.length||exporting||active!==null} on:click={exportPng}>{exporting?'Экспорт…':'PNG'}</button></div>
         {:else if mode==='photo'}
           <div class="photo-area"><input type="file" accept="image/png,image/jpeg,image/webp" bind:this={photoInput} on:change={pickPhoto} hidden/>{#if photo}<img src={photo} alt="Загруженная формула"/><p>{photoName}</p>{:else}<h2>Добавить фотографию</h2><p>PNG, JPEG или WebP до 20 МБ</p>{/if}<button on:click={()=>photoInput.click()}>Выбрать изображение</button></div>
-        {:else}<div class="keyboard-area"><h2>Ввод LaTeX</h2><label for="latex">Математическое выражение</label><textarea id="latex" bind:value={latex} placeholder="Введите LaTeX…"></textarea><button class="primary" on:click={()=>{result=true;focus=false;}}>Показать исходный текст</button><p>Визуальный редактор MathLive будет подключён отдельно.</p></div>{/if}
-        {#if mode!=='keyboard'}<div class="recognition"><button class="primary" disabled title="Подключение нейросети запланировано на следующий этап">Распознать формулу</button><small>Распознавание пока недоступно</small></div>{/if}
+        {:else}<div class="keyboard-area"><h2>Ввод LaTeX</h2><label for="latex">Математическое выражение</label><textarea id="latex" maxlength="100000" bind:value={latex} placeholder="Введите LaTeX…"></textarea><button class="primary" on:click={()=>{result=true;focus=false;}}>Показать исходный текст</button><p>Визуальный редактор MathLive будет подключён отдельно.</p></div>{/if}
+        {#if mode!=='keyboard'}<div class="recognition"><button class="primary" disabled title="Подключение нейросети запланировано на этап 0.4">Распознать формулу</button><small>Распознавание пока недоступно</small></div>{/if}
       </section>
-      {#if result&&!focus}<aside class="floating side result"><div class="panel-head"><h2>Результат</h2><button aria-label="Закрыть результат" on:click={()=>result=false}>×</button></div><p>Исходный LaTeX, введённый вручную:</p><pre>{latex||'Нет выражения'}</pre><button disabled={!latex} on:click={copy}>Копировать LaTeX</button><button disabled>Экспорт в Word</button></aside>{/if}
+      {#if result&&!focus}<aside class="floating side result" style:--result-width={`${resultWidth}px`}><div class="panel-head"><h2>Результат</h2><button aria-label="Закрыть результат" on:click={()=>result=false}>×</button></div><label class="panel-size">Ширина панели <input type="range" min="200" max="500" step="10" bind:value={resultWidth}/></label><p>Исходный LaTeX, введённый вручную:</p><pre>{latex||'Нет выражения'}</pre><button disabled={!latex} on:click={copy}>Копировать LaTeX</button><button disabled>Экспорт в Word</button></aside>{/if}
     </div>
   </main>
-  <footer><span>{runtime}</span><span role="status">{notice||'Локальный режим · Без регистрации'}</span><span>Foundation</span></footer>
+  <footer><span>{runtime}</span><span role="status">{notice||'Локальный режим · Без регистрации'}</span><span>{draftStatus||'Workspace'}</span></footer>
 </div>
