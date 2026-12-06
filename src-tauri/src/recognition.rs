@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File},
+    fs,
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex, MutexGuard},
@@ -10,11 +10,11 @@ use std::{
 use tauri::{AppHandle, Manager, State};
 
 const MAX_BYTES: usize = 16 * 1024 * 1024;
-const MODELS: [&str; 3] = ["PP-FormulaNet_plus-M", "PP-FormulaNet_plus-S", "PP-FormulaNet-S"];
+const MODELS: [&str; 5] = ["PP-FormulaNet_plus-M", "PP-FormulaNet_plus-S", "PP-FormulaNet-S", "PP-FormulaNet_plus-L", "UniMERNet"];
 const TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Default)]
-struct Inner { busy: bool, cancelled: bool, closing: bool, active_id: Option<String>, cancelled_id: Option<String>, child: Option<Child> }
+struct Inner { busy: bool, cancelled: bool, closing: bool, active_id: Option<String>, cancelled_id: Option<String>, child: Option<Child>, folder: Option<tempfile::TempDir>, model: Option<String>, completed: Option<Instant> }
 #[derive(Clone, Default)]
 pub struct Engine(Arc<Mutex<Inner>>);
 impl Engine {
@@ -26,7 +26,7 @@ impl Engine {
         inner.busy = true;
         inner.active_id = Some(request_id.to_owned());
         inner.cancelled = false;
-        Ok(Job(self.clone()))
+        Ok(Job(self.clone(), false))
     }
     fn cancel_job(&self, request_id: String) {
         let mut inner = self.lock();
@@ -40,14 +40,14 @@ impl Engine {
         let mut inner = self.lock();
         inner.cancelled = true;
         inner.closing = true;
-        if let Some(child) = inner.child.as_mut() { let _ = child.kill(); }
+        stop(&mut inner);
     }
 }
-struct Job(Engine);
+struct Job(Engine, bool);
 impl Drop for Job {
     fn drop(&mut self) {
         let mut inner = self.0.lock();
-        if let Some(mut child) = inner.child.take() { let _ = child.kill(); let _ = child.wait(); }
+        if !self.1 || inner.cancelled || inner.closing { stop(&mut inner); }
         inner.busy = false;
         inner.active_id = None;
     }
@@ -59,11 +59,13 @@ pub struct Recognition { latex: String, model: String, load_seconds: f64, infere
 #[derive(Deserialize)]
 struct Reply { result: Option<Recognition>, error: Option<String> }
 
-fn paths(app: &AppHandle) -> Result<(PathBuf, PathBuf), String> {
+pub(crate) fn paths(app: &AppHandle) -> Result<(PathBuf, PathBuf), String> {
     // No paths or executable arguments from the webview. The developer chooses Python in the shell.
-    let python = std::env::var_os("MATHFLOW_PYTHON").map(PathBuf::from)
-        .ok_or("Сначала укажи MATHFLOW_PYTHON и перезапусти приложение.")?;
-    if !python.is_absolute() || !python.is_file() { return Err("MATHFLOW_PYTHON должен указывать на существующий python.exe.".into()); }
+    let python = if let Some(p) = std::env::var_os("MATHFLOW_PYTHON") { PathBuf::from(p) } else {
+        let managed = app.path().app_local_data_dir().map_err(|e| e.to_string())?.join("engine").join("venv").join("Scripts").join("python.exe");
+        if managed.is_file() { managed } else if cfg!(debug_assertions) { PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../engine/.venv/Scripts/python.exe") } else { managed }
+    };
+    if !python.is_absolute() || !python.is_file() { return Err("Подготовь Python-движок или укажи MATHFLOW_PYTHON и перезапусти приложение.".into()); }
     let script = if cfg!(debug_assertions) {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../engine/recognize.py")
     } else {
@@ -98,44 +100,61 @@ pub async fn recognize_formula(app: AppHandle, engine: State<'_, Engine>, bytes:
     tauri::async_runtime::spawn_blocking(move || execute(job, python, script, bytes, model))
         .await.map_err(|e| format!("Ошибка задачи: {e}"))?
 }
-fn execute(job: Job, python: PathBuf, script: PathBuf, bytes: Vec<u8>, model: String) -> Result<Recognition, String> {
-    let temp = tempfile::Builder::new().prefix("mathflow-native-").tempdir().map_err(|e| e.to_string())?;
-    let job = job; // terminate/reap child before temporary files are removed
-    let input = temp.path().join("formula.png");
-    let output = temp.path().join("reply.json");
-    let log = temp.path().join("engine.log");
-    fs::write(&input, bytes).map_err(|e| e.to_string())?;
-    let stderr = File::create(&log).map_err(|e| e.to_string())?;
-    let mut cmd = Command::new(python);
-    cmd.arg("-u").arg(script).arg("--input").arg(&input).arg("--output").arg(&output).arg("--model").arg(&model)
-        .current_dir(temp.path()).env("PYTHONUTF8", "1").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::from(stderr));
-    #[cfg(windows)] { use std::os::windows::process::CommandExt; cmd.creation_flags(0x08000000); }
-    {
-        let mut inner = job.0.lock();
+fn stop(inner: &mut Inner) {
+    if let Some(mut child) = inner.child.take() { let _ = child.kill(); let _ = child.wait(); }
+    inner.folder = None; inner.model = None; inner.completed = None;
+}
+#[tauri::command]
+pub fn release_model(engine: State<'_, Engine>) -> Result<(), String> {
+    let mut inner=engine.lock(); if inner.busy { return Err("Дождись завершения распознавания".into()); }
+    stop(&mut inner); Ok(())
+}
+fn execute(mut job: Job, python: PathBuf, script: PathBuf, bytes: Vec<u8>, model: String) -> Result<Recognition, String> {
+    let folder = {
+        let mut inner=job.0.lock();
         if inner.cancelled || inner.closing { return Err("Распознавание отменено.".into()); }
-        inner.child = Some(cmd.spawn().map_err(|e| format!("Не удалось запустить Python: {e}"))?);
-    }
-    let started = Instant::now();
-    let status = loop {
+        let live=match inner.child.as_mut() { Some(c)=>c.try_wait().map_err(|e|e.to_string())?.is_none(), None=>false };
+        if !live || inner.model.as_deref()!=Some(model.as_str()) || inner.completed.is_some_and(|t|t.elapsed()>=Duration::from_secs(110)) {
+            stop(&mut inner);
+            let folder=tempfile::Builder::new().prefix("mathflow-native-").tempdir().map_err(|e|e.to_string())?;
+            let mut cmd=Command::new(&python);
+            cmd.arg("-u").arg(&script).arg("--serve").arg(folder.path()).arg("--idle-seconds").arg("120")
+                .current_dir(folder.path()).env("PYTHONUTF8","1").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            #[cfg(windows)] { use std::os::windows::process::CommandExt; cmd.creation_flags(0x08000000); }
+            // Publish the first request before spawning, so the worker sees it immediately.
+            fs::write(folder.path().join("formula.png"), &bytes).map_err(|e|e.to_string())?;
+            fs::write(folder.path().join("request.json"),serde_json::json!({"model": &model}).to_string()).map_err(|e|e.to_string())?;
+            inner.child=Some(cmd.spawn().map_err(|e|format!("Не удалось запустить Python: {e}"))?);
+            inner.folder=Some(folder);inner.model=Some(model.clone());
+        } else {
+            let p=inner.folder.as_ref().ok_or("Нет рабочей папки")?.path();
+            let _=fs::remove_file(p.join("reply.json"));
+            fs::write(p.join("formula.png"), &bytes).map_err(|e|e.to_string())?;
+            fs::write(p.join("request.tmp"),serde_json::json!({"model": &model}).to_string()).map_err(|e|e.to_string())?;
+            fs::rename(p.join("request.tmp"),p.join("request.json")).map_err(|e|e.to_string())?;
+        }
+        inner.folder.as_ref().ok_or("Нет рабочей папки")?.path().to_path_buf()
+    };
+    let output=folder.join("reply.json"); let started=Instant::now();
+    loop {
         {
-            let mut inner = job.0.lock();
-            if inner.cancelled { return Err("Распознавание отменено.".into()); }
-            if started.elapsed() > TIMEOUT { return Err("Истекло время ожидания движка (10 минут).".into()); }
-            if let Some(status) = inner.child.as_mut().ok_or("Движок не запущен")?.try_wait().map_err(|e| e.to_string())? {
-                inner.child = None;
-                break status;
-            }
+            let mut inner=job.0.lock();
+            if inner.cancelled || inner.closing {return Err("Распознавание отменено.".into());}
+            if started.elapsed()>TIMEOUT {return Err("Истекло время ожидания движка (10 минут).".into());}
+            if output.is_file() {break;}
+            if let Some(status)=inner.child.as_mut().ok_or("Движок не запущен")?.try_wait().map_err(|e|e.to_string())? {return Err(format!("Python завершился без результата ({status}). Повтори запрос или проверь окружение."));}
         }
         thread::sleep(Duration::from_millis(100));
-    };
-    if !status.success() || !output.is_file() {
-        return Err(format!("Python завершился без результата ({status}). Проверь окружение PaddleOCR."));
     }
-    if fs::metadata(&output).map_err(|e| e.to_string())?.len() > 1_500_000 { return Err("Ответ движка слишком большой.".into()); }
-    let reply: Reply = serde_json::from_slice(&fs::read(output).map_err(|e| e.to_string())?).map_err(|e| format!("Ошибка ответа движка: {e}"))?;
-    let result = reply.result.ok_or_else(|| reply.error.unwrap_or_else(|| "Нет результата.".into()))?;
-    if result.model != model || result.latex.trim().is_empty() || result.latex.chars().count() > 100_000 { return Err("Недопустимый ответ движка.".into()); }
-    Ok(result)
+    if fs::metadata(&output).map_err(|e|e.to_string())?.len()>1_500_000 {return Err("Ответ движка слишком большой.".into());}
+    let reply:Reply=serde_json::from_slice(&fs::read(&output).map_err(|e|e.to_string())?).map_err(|e|format!("Ошибка ответа движка: {e}"))?;
+    fs::remove_file(&output).map_err(|e|e.to_string())?;
+    let result=reply.result.ok_or_else(||reply.error.unwrap_or_else(||"Нет результата.".into()))?;
+    if result.model!=model||result.latex.trim().is_empty()||result.latex.chars().count()>100_000{return Err("Недопустимый ответ движка.".into());}
+    // Do not keep images after inference; the worker only keeps the model.
+    let _=fs::remove_file(folder.join("formula.png"));let _=fs::remove_file(folder.join("normalized.png"));
+    job.0.lock().completed=Some(Instant::now());
+    job.1=true;Ok(result)
 }
 #[cfg(test)]
 mod tests {

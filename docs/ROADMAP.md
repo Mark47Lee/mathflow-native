@@ -1,11 +1,6 @@
-# План
-0.1 Foundation — окно, холст, IPC, Git.
-0.2 Workspace — улучшение работы с пером, стабильный масштаб, автосохранение, панели.
-0.3 Math Editor — MathLive, визуальная клавиатура.
-0.4 Recognition — интерфейс движков и управляемый PaddleOCR sidecar, проверка качества.
-0.5 Library — SQLite и миграции.
-0.6 Export — LaTeX, MathML, DOCX/OMML.
-0.7 Capture — захват области экрана.
-0.8 Native AI — измеряемый эксперимент с ONNX, без гарантии конвертации.
-0.9 Quality — Windows tests, профилирование, безопасность, подпись релизов.
-1.0 Release — установщик и подписанные обновления.
+# Roadmap
+- 0.1–0.5: foundation, workspace, MathLive, recognition, library.
+- 1.0.0-beta.1: Word, capture via clipboard, resident model, backup/import, independent Python setup, NSIS configuration.
+- Beta 2: Windows test feedback, native model management, accessibility and internationalization, startup/performance measurements.
+- RC: packaged engine onboarding, signing and updates, clean PC tests, license review.
+- Stable: only after acceptance tests. ONNX research separate from stable gate.

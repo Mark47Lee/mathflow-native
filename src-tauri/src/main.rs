@@ -2,6 +2,8 @@
 use std::{fs::{self, OpenOptions}, io::Write, time::{SystemTime, UNIX_EPOCH}};
 use tauri::Manager;
 mod recognition;
+mod library;
+mod export;
 #[derive(serde::Serialize)]
 struct AppInfo { version: String, engine: &'static str }
 #[tauri::command]
@@ -29,7 +31,7 @@ fn export_ink_png(app: tauri::AppHandle, bytes: Vec<u8>) -> Result<String, Strin
 fn main() {
     tauri::Builder::default()
         .manage(recognition::Engine::default())
-        .invoke_handler(tauri::generate_handler![app_info, export_ink_png, recognition::recognition_status, recognition::recognize_formula, recognition::cancel_recognition])
+        .invoke_handler(tauri::generate_handler![app_info, export_ink_png, export::export_word, recognition::release_model, recognition::recognition_status, recognition::recognize_formula, recognition::cancel_recognition, library::library_list, library::library_save, library::library_update, library::library_change, library::draft_load, library::draft_save, library::library_backup, library::library_auto_backup, library::library_backups, library::library_import_backup])
         .build(tauri::generate_context!())
         .expect("MathFlow Native could not start")
         .run(|app, event| {

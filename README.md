@@ -1,80 +1,56 @@
-# MathFlow Native 0.4.0 — Recognition
+# MathFlow Native 1.0.0-beta.1
 
-Tauri 2 + Rust + Svelte 5 + TypeScript. Windows first.
+Local-first mathematical workspace. Windows first. Rust / Tauri / Svelte / MathLive / SQLite / PaddleOCR CPU. No equation solving, no registration, no telemetry added. Existing app identifier `com.mathflow.native` and schema version 1 retained.
 
-## Обновление Workspace
+## Install over 0.5 (PowerShell)
 
-Закройте приложение и остановите `npm run tauri dev`. Распакуйте файлы обновления поверх корня mathflow-native, сохранив .git и существующие lock-файлы. Выполните `npm install`, `npm test`, `npm run check`, `npm run tauri dev`. Не удаляйте Cargo.lock: Cargo обновит версию локального пакета при сборке. После проверки сохраните оба lock-файла в Git.
-
-## Workspace
-
-- Холст SVG 1200×760 логических единиц. Масштаб 100–400%, Ctrl+колесо или кнопки ±; клик на процентах сбрасывает масштаб. Рука или средняя кнопка мыши перемещает увеличенный холст.
-- Панель рисования: перетащите за ручку с точками к нужному краю, либо выберите сторону в настройках. Это привязка к четырём сторонам, не произвольное размещение.
-- Восстановление последнего черновика (штрихи, LaTeX, настройки) из localStorage; запись с задержкой 350 мс и при pagehide. Фото, история undo/redo и масштаб не восстанавливаются. Это временное хранение до этапа SQLite, не резервная копия. Браузерный и настольный режимы, dev и production могут иметь разные хранилища.
-- PNG: все штрихи, даже вне видимой при увеличении области, обрезаются по общим границам с полями 24 единицы и сохраняются в масштабе 2x; чёрный цвет на белом фоне независимо от темы. В Tauri Rust записывает файл в app_local_data_dir()/exports без выбора пользовательского пути. Путь выводится в статусе; в браузере используется скачивание.
-- Ширина панели результата регулируется ползунком; результат можно открыть отдельной кнопкой вверху. Панель результата отображает формулу через MathLive и позволяет открыть исходный LaTeX.
-
-## Проверка вручную
-
-1. Нарисовать дробь и отдельную точку; проверить undo/redo, ластик, обе темы.
-2. Увеличить масштаб до 200%, переместиться инструментом «Рука», вернуть 100%. Штрихи не должны меняться.
-3. Переместить панель к каждому краю, проверить обычный и удобный режимы.
-4. Экспортировать PNG, открыть путь из строки состояния в Проводнике. Проверить белый фон, чёрные линии, точку, отсутствие сетки, полную формулу.
-5. Закрыть приложение после завершённого штриха, запустить снова, проверить черновик и настройки.
-6. Открыть панель результата, изменить ширину, проверить переходы между рукописью, фото и клавиатурой.
-
-20 Node-тестов проверяют геометрию, черновик, шаблоны клавиатуры и вспомогательную обработку MathML. Сборка Svelte/Rust и GUI в среде подготовки не проверены (нет Rust, npm registry недоступен). Динамическое давление пера, произвольное положение панели, SQLite, распознавание и Word отложены. Установщик пока отключён.
-
-## Архитектура
-
-- `src/App.svelte`: Floating Tools.
-- `src/lib/ink.js`: геометрия штрихов и ластика.
-- `src/lib/workspace.js`: масштаб, привязка панели, границы PNG, валидация черновика.
-- `src-tauri/src/main.rs`: IPC, сохранение PNG в выделенную папку приложения.
-- `tests`: тесты Node.
-
-Vite только для разработки; нет собственного runtime HTTP-сервера. Нет телеметрии и регистрации.
-
-## Math Editor 0.3
-
-- MathLive 0.111.4 закреплён в package.json; npm install обновляет package-lock.json. Редактор загружается при открытии, шрифты импортируются из локального npm-пакета, без CDN.
-- Вкладка «Клавиатура»: визуальное редактирование, три группы кнопок, ввод с физической клавиатуры, переключение на исходный LaTeX. Исходный текст изменяется только кнопкой «Применить LaTeX»; при выходе без применения изменения не сохраняются.
-- Панель результата использует тот же LaTeX, не отдельную копию. Черновик 0.2 совместим. Вставка шаблонов не решает уравнения; computeEngine отключён, стандартное меню MathLive скрыто и очищено. MathML копируется как текст, не вставляется в DOM.
-- После установки выполнить npm run build и npm run tauri dev. Проверить дробь (Tab между полями), степень, матрицу, обе темы, редактирование сырого LaTeX, копирование MathML в текстовый редактор, перезапуск и сохранение холста. Проверить работу без интернета после установки зависимостей.
-- В среде подготовки проверены только 20 тестов чистых функций; реальный MathLive, его шрифты, clipboard, TypeScript/Svelte и Tauri GUI не проверены: npm registry недоступен (EAI_AGAIN), Rust отсутствует.
-
-
-## Recognition 0.4 (development build)
-
-Используется отдельный процесс Python + PaddleOCR CPU, запускаемый Rust без shell и без локального HTTP-сервера. Модель по умолчанию PP-FormulaNet_plus-M, доступны также Plus-S и S. Модель выбирается на время текущего сеанса. При каждом запросе процесс загружается заново и выгружается после окончания; это намеренно простой вариант с низкой памятью в простое, а не оптимизация задержки. Первый запрос может скачивать модель из сети. Не называйте работу офлайн подтверждённой до проверки с отключённой сетью и уже скачанной моделью.
-
-**Для разработки на Windows:** можно использовать проверенный Python из старого MathFlow, не меняя его файлы. Закройте старый MathFlow, затем в PowerShell нового проекта:
+1. Save current working changes in Git. Close the app and stop `tauri dev`. Make a database backup from 0.5 before updating (if 0.5 has not been installed, first test it or preserve the previous data). Work on `dev/1.0`, not main.
+2. Extract the archive contents into the repository root. This is a complete source tree, not a patch; `.git`, Cargo.lock, package-lock.json, node_modules, venv and target are not included. Existing lockfiles should be retained and updated by the normal dependency commands.
+3. In the project root:
 
 ```powershell
-$env:MATHFLOW_PYTHON = "$HOME\OneDrive\Desktop\mathflow-starter\.venv\Scripts\python.exe"
-Test-Path $env:MATHFLOW_PYTHON
-& $env:MATHFLOW_PYTHON -c "from paddleocr import FormulaRecognition; print('Engine OK')"
 npm install
 npm test
 npm run check
 npm run build
-& $env:MATHFLOW_PYTHON -m unittest discover -s tests -p test_recognition.py
 cargo test --manifest-path src-tauri/Cargo.toml
+```
+
+For the first smoke test, reuse the previously tested Python (the existing environment is not modified):
+
+```powershell
+$env:MATHFLOW_PYTHON = "$HOME\OneDrive\Desktop\mathflow-starter\.venv\Scripts\python.exe"
+& $env:MATHFLOW_PYTHON -m unittest discover -s tests -p 'test_*.py'
 npm run tauri dev
 ```
 
-Если старая среда отсутствует, создайте отдельную через Python 3.12 и установите зависимости:
+To prepare an independent Python environment (requires installed Python 3.12 and internet for pip/model download):
 
 ```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r engine/requirements.txt
-$env:MATHFLOW_PYTHON = (Resolve-Path .\.venv\Scripts\python.exe).Path
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-engine.ps1
+Remove-Item Env:MATHFLOW_PYTHON -ErrorAction SilentlyContinue
+npm run tauri dev
 ```
 
-Переменная окружения действует только в текущем PowerShell. Проверка «Движок подключён» означает наличие пути к Python и скрипту, а не загруженные веса. Установщик и автономная поставка Python не реализованы. В режиме браузера распознавание недоступно.
+The script installs into `%LOCALAPPDATA%\com.mathflow.native\engine\venv`, not the system environment or Classic project. The optional `-UseProject` flag instead creates `engine/.venv` for development. A configured external interpreter via MATHFLOW_PYTHON takes precedence. A venv is not a standalone Python distribution and depends on the installed base interpreter. The model cache is PaddleX's existing user cache; first use may download weights. No auto-update service is enabled. Do not publish a stable release yet.
 
-Холст преобразуется в PNG с белым фоном, чёрными штрихами, без сетки и лишних полей. Фото преобразуется в PNG, прозрачность накладывается на белый фон, длинная сторона ограничивается 3000 px; ориентация при декодировании зависит от WebView. Для формулы на целой странице сначала обрежьте фото самостоятельно. Изображения передаются через IPC (ограничение 16 МБ / 12 Мп) и помещаются во временный каталог. Никаких произвольных команд или путей из frontend. Одновременное распознавание одного изображения, тайм-аут 10 минут; отмена завершает дочерний процесс. Временные файлы удаляются после завершения процесса (аварийное завершение ОС может оставить остатки). Принятие результата явное, старый LaTeX не перезаписывается без согласия. Не выполняется решение, упрощение или исправление формул. Принимаются только результаты допустимой длины; это не доказательство их математической правильности.
+## What to test manually
 
-Проверки: 20 тестов JS и 7 тестов Python (Pillow и имитация PaddleOCR); Rust unit-тесты добавлены, но Rust отсутствует в среде подготовки. Svelte/MathLive, реальный PaddleOCR, отмена и очистка при выходе на Windows требуют проверки. Версия 0.3 на компьютере пользователя не подтверждена отдельными логами. Сборка установщика пока отключена. После принятия формулы можно перейти в редактор и скопировать LaTeX/MathML; Word будет позже.
+- All 0.1–0.5 features: drawing/eraser, undo/redo, scaling, keyboard, PNG, SQLite save/history/search, draft recovery, themes, Floating Tools. Confirm 0.5 schema/IPC with old data. Test a library backup and imported formulas, duplicates excluded.
+- Recognition: in Photo load `tests/fixtures/recognition-fraction.png` with Plus-M. Verify `\frac{2x+x^2}{x^2-3}`. Run twice within 110 seconds; second request should report model load 0 s if worker remained alive. Switch models, cancel active work, use manual release, wait over two minutes and repeat. Check Task Manager after closing. If anything fails, record the actual error. All five models selectable; no guarantee that Plus-L/UniMERNet fit the machine. The model remains in a child process until idle timeout (120s), manual release, switch, normal app exit or failure. A worker crash/timeout is surfaced. After abnormal termination a child may survive temporarily; not a process-tree isolation guarantee. Input/output temporary files are removed on success; OS crashes may leave remnants.
+- Word: enter a fraction and root in MathLive, export to Word in result panel, open the printed path in Explorer/Word. Double-click the equation and edit numerator/denominator. Queue two different formulas and export queue. Word export uses presentation MathML converted to OMML via the Python standard library; supported structures include common tokens, fractions, radicals, scripts, limits and rectangular matrices. Some MathLive output tags or specialized styles may be rejected; layout/typography may differ. Unsupported nodes fail with an error rather than generating a plain-text formula. XML tests are not MS Word acceptance or roundtrip tests. Queue is session-only. Files go to application exports; no file picker or direct rich Word clipboard yet.
+- Capture: in Windows press Win+Shift+S, select the area, return to MathFlow Photo/Ink and press Ctrl+V. Paste handles image file clipboard events only. No built-in global shortcut or screen overlay. Crop fields represent left/top/right/bottom boundaries as percentages of the original image; preview remains uncropped. Verify input recognition. Photo does not persist in draft.
+- Backups: daily snapshot on opening (UTC day), plus manual backup. Library -> Show copies -> import formulas from an existing local copy. Import is transactional, keeps current records and draft, ignores trash, deduplicates exact latex/title/category/tags. Does not restore all database state or replace a corrupted live DB. Keep independent backups outside app storage. No automatic removal of old backups; check disk space. If live DB is corrupt, close all instances and restore manually from a verified copy after safeguarding the current database and sidecars.
+- Offline: after successful model preparation, disconnect network and test. Offline PaddleOCR behavior depends on installed packages/model cache and has not been verified in this environment.
 
-Для контрольного фото используйте `tests/fixtures/recognition-fraction.png`. Ожидаемая структура: `\frac{2x+x^2}{x^2-3}`. После распознавания проверьте вручную, примите результат, перейдите к редактированию. Проверьте и отмену во время загрузки модели.
+## Build Windows installer (after smoke tests)
+
+```powershell
+npm run tauri build
+```
+
+Tauri NSIS bundle configured under `src-tauri/target/release/bundle/nsis/` (actual path may vary with Cargo target settings). Python scripts and requirements packaged as resources, but Python itself, weights and PaddleOCR are not included. For a new PC, install Python 3.12 and run the packaged `engine/setup-engine.ps1` in the installation directory or use the script from source; restart app. The installer is unsigned at this stage, and no automatic installation of Python or automatic signed updating is enabled. Do not treat this as an offline full installer. Windows build pipeline checks committed lockfiles; run `npm install` and `cargo test` locally before committing the archive.
+
+## Tests and known gaps
+
+26 Node tests, 20 Python tests (Pillow, simulated model, file protocol, SQL, OMML XML), executed in the preparation environment. Rust source, Svelte production build, actual PaddleOCR, clipboard, Word rendering and installer have not been executed here. npm registry failed with EAI_AGAIN, cargo unavailable. Model manager download/deletion/integrity checks, full i18n, customizable/global shortcuts, direct rich Word paste, PNG rendering of typeset formulas (handwriting PNG works), installer onboarding, signed updates and ONNX remain future work. No claims about RAM/startup improvement without new measurements. No license chosen for distribution yet; review third-party package/model licenses before publishing. See `docs/BETA-CHECKLIST.md`.

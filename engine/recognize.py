@@ -3,10 +3,10 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from time import perf_counter
+from time import perf_counter, sleep
 from contextlib import redirect_stdout
 
-MODELS = ('PP-FormulaNet_plus-M', 'PP-FormulaNet_plus-S', 'PP-FormulaNet-S')
+MODELS = ('PP-FormulaNet_plus-M', 'PP-FormulaNet_plus-S', 'PP-FormulaNet-S', 'PP-FormulaNet_plus-L', 'UniMERNet')
 MAX_PIXELS = 12_000_000
 MAX_LATEX = 100_000
 
@@ -51,12 +51,47 @@ def recognize(source, model_name, factory=None):
             'inference_seconds': round(perf_counter() - loaded, 3)}
 
 
+class ResidentModel:
+    def __init__(self, factory=None):
+        self.factory=factory; self.model=None; self.name=None
+    def run(self, source, name):
+        if name not in MODELS: raise ValueError('Неизвестная модель.')
+        target=source.with_name('normalized.png'); normalize_image(source,target)
+        started=perf_counter(); load=0.0
+        if self.name!=name or self.model is None:
+            self.model=None; self.name=None
+            if self.factory is None:
+                from paddleocr import FormulaRecognition
+                self.factory=FormulaRecognition
+            self.model=self.factory(model_name=name,device='cpu',cpu_threads=4)
+            self.name=name;load=perf_counter()-started
+        started=perf_counter()
+        latex=extract_latex(next(iter(self.model.predict(input=str(target),batch_size=1))))
+        return {'latex':latex,'model':name,'load_seconds':round(load,3),'inference_seconds':round(perf_counter()-started,3)}
+
+def serve(folder, idle_seconds=120):
+    resident=ResidentModel(); last=perf_counter(); request=folder/'request.json'
+    while perf_counter()-last < idle_seconds:
+        if not request.is_file():sleep(.1);continue
+        try:
+            job=json.loads(request.read_text(encoding='utf-8'));request.unlink()
+            with redirect_stdout(sys.stderr):result=resident.run(folder/'formula.png',job['model'])
+            reply={'result':result}
+        except Exception as exc:reply={'error':f'{type(exc).__name__}: {exc}'[:2000]}
+        partial=folder/'reply.tmp';partial.write_text(json.dumps(reply,ensure_ascii=True),encoding='utf-8');partial.replace(folder/'reply.json');last=perf_counter()
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--input', type=Path, required=True)
-    parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--model', choices=MODELS, required=True)
+    parser.add_argument('--input', type=Path)
+    parser.add_argument('--serve', type=Path)
+    parser.add_argument('--idle-seconds', type=int, default=120)
+    parser.add_argument('--output', type=Path)
+    parser.add_argument('--model', choices=MODELS)
     args = parser.parse_args()
+    if args.serve is not None:
+        serve(args.serve, max(5,min(600,args.idle_seconds)));return
+    if not all((args.input,args.output,args.model)):parser.error("input, output and model required")
     try:
         with redirect_stdout(sys.stderr):
             result = recognize(args.input, args.model)
